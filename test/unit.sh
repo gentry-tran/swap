@@ -129,25 +129,45 @@ run 'work\n' swap                          # only the account line — no browse
 t_rc "swap by name rc0" 0
 t_eq "swap by name active" "$(cat "$SWAP_VAULT/.active")" "work"
 t_eq "swap by name slot restored" "$(cat "$FAKE_KC")" "$(cat "$SWAP_VAULT/work.keychain")"
-t_has "swap valid auth -> no browser" "Auth still valid"
+t_has "swap valid auth -> no browser" "Auth valid"
 t_hasnot "swap valid: no browser prompt" "Which browser"
 t_eq "swap saved-browser untouched" "$(acct_field work browser)" "Safari"
 run 'nope\n' swap                        # invalid account selection
 t_rc "swap invalid pick rc1" 1; t_has "swap invalid msg" "No such account"
 
-# --- expired session WITH a saved installed browser: re-auth, NO prompt ---
+# --- expired access token WITH valid refresh: auto-refresh, NO browser ---
 fresh
 run - add exp --email exp@example.com --browser Safari >/dev/null
-# A COMPLETE saved account (token + identity) whose token is expired and carries
-# no refresh token. Both files must exist or it's treated as needs-login, not expired.
-printf '%s' '{"claudeAiOauth":{"accessToken":"EXPIRED-TOKEN","expiresAt":0}}' > "$SWAP_VAULT/exp.keychain"
+printf '%s' '{"claudeAiOauth":{"accessToken":"EXPIRED-TOKEN","refreshToken":"GOOD-RT","expiresAt":0}}' > "$SWAP_VAULT/exp.keychain"
 printf '%s' '{"emailAddress":"exp@example.com","accountUuid":"uuid-exp"}' > "$SWAP_VAULT/exp.oauth.json"
 run 'exp\n' swap
-t_rc "swap expired rc0" 0
-t_has "swap expired announces re-auth" "is expired"
-t_hasnot "swap expired: no prompt (browser saved)" "Which browser"
-t_filehas "swap expired re-logged in" "$SWAP_VAULT/exp.keychain" "fake-exp@example.com"
-t_eq "swap expired active" "$(cat "$SWAP_VAULT/.active")" "exp"
+t_rc "swap refresh rc0" 0
+t_has "swap refresh announces refresh" "Refreshed token"
+t_hasnot "swap refresh: no browser" "to sign in"
+t_filehas "swap refresh vault updated" "$SWAP_VAULT/exp.keychain" "refreshed-GOOD-RT"
+t_eq "swap refresh active" "$(cat "$SWAP_VAULT/.active")" "exp"
+
+# --- expired access token with DEAD refresh: falls back to browser re-auth ---
+fresh
+run - add dead --email dead@example.com --browser Safari >/dev/null
+printf '%s' '{"claudeAiOauth":{"accessToken":"EXPIRED-TOKEN","refreshToken":"DEAD","expiresAt":0}}' > "$SWAP_VAULT/dead.keychain"
+printf '%s' '{"emailAddress":"dead@example.com","accountUuid":"uuid-dead"}' > "$SWAP_VAULT/dead.oauth.json"
+run 'dead\n' swap
+t_rc "swap dead-refresh rc0" 0
+t_has "swap dead-refresh falls back to browser" "is expired"
+t_filehas "swap dead-refresh re-logged in" "$SWAP_VAULT/dead.keychain" "fake-dead@example.com"
+t_eq "swap dead-refresh active" "$(cat "$SWAP_VAULT/.active")" "dead"
+
+# --- expired access, NO refresh token at all: browser re-auth ---
+fresh
+run - add noref --email noref@example.com --browser Safari >/dev/null
+printf '%s' '{"claudeAiOauth":{"accessToken":"EXPIRED-TOKEN","expiresAt":0}}' > "$SWAP_VAULT/noref.keychain"
+printf '%s' '{"emailAddress":"noref@example.com","accountUuid":"uuid-noref"}' > "$SWAP_VAULT/noref.oauth.json"
+run 'noref\n' swap
+t_rc "swap no-refresh rc0" 0
+t_has "swap no-refresh falls back to browser" "is expired"
+t_filehas "swap no-refresh re-logged in" "$SWAP_VAULT/noref.keychain" "fake-noref@example.com"
+t_eq "swap no-refresh active" "$(cat "$SWAP_VAULT/.active")" "noref"
 
 # --- needs-login WITH a saved installed browser: NO prompt ---
 fresh

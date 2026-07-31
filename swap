@@ -40,6 +40,9 @@ KEYCHAIN_ACCOUNT="${USER:-$(id -un)}"
 # `claude` reporting the previous account ("auth didn't update").
 CLAUDE_JSON="${SWAP_CLAUDE_JSON:-$HOME/.claude.json}"
 
+OAUTH_TOKEN_ENDPOINT="https://platform.claude.com/v1/oauth/token"
+OAUTH_CLIENT_ID="https://claude.ai/oauth/claude-code-client-metadata"
+
 mkdir -p "$VAULT"
 
 # ── Config helpers ──────────────────────────────────────
@@ -178,15 +181,15 @@ if oa is not None:
 restore_oauth() {
   local name="$1" f="$VAULT/${name}.oauth.json"
   [ -s "$f" ] || return 0
-  [ -f "$CLAUDE_JSON" ] || return 0
   CJ="$CLAUDE_JSON" OA="$f" python3 -c "
 import json, os
-try:
-    d = json.load(open(os.environ['CJ']))
-    oa = json.load(open(os.environ['OA']))
+try: oa = json.load(open(os.environ['OA']))
 except Exception: raise SystemExit
+p = os.environ['CJ']
+try: d = json.load(open(p))
+except Exception: d = {}
 d['oauthAccount'] = oa
-json.dump(d, open(os.environ['CJ'], 'w'))
+json.dump(d, open(p, 'w'))
 " 2>/dev/null
   return 0
 }
@@ -265,12 +268,66 @@ sync_active_snapshot() {
   fi
 }
 
+# Refresh an expired access token using the refresh token, then update both the
+# keychain and vault. Returns 0 on success, 1 on failure (caller falls back to
+# browser login). Arg: account name.
+try_refresh() {
+  local name="$1"
+  local kc="$VAULT/${name}.keychain"
+  [ -s "$kc" ] || return 1
+  local rt
+  rt=$(python3 -c "
+import json
+o = json.load(open('$kc')).get('claudeAiOauth', {})
+print(o.get('refreshToken', ''))
+" 2>/dev/null)
+  [ -z "$rt" ] && return 1
+
+  local resp
+  resp=$(curl -sf -X POST "$OAUTH_TOKEN_ENDPOINT" \
+    -H "Content-Type: application/json" \
+    -d "{\"grant_type\":\"refresh_token\",\"refresh_token\":\"$rt\",\"client_id\":\"$OAUTH_CLIENT_ID\"}" 2>/dev/null) || return 1
+
+  local new_blob
+  new_blob=$(KC="$kc" python3 -c "
+import json, sys, os, time
+try: resp = json.loads('''$resp''')
+except Exception: sys.exit(1)
+at = resp.get('access_token', '')
+new_rt = resp.get('refresh_token', '')
+expires_in = resp.get('expires_in', 3600)
+if not at: sys.exit(1)
+old = json.load(open(os.environ['KC']))
+oa = old.get('claudeAiOauth', old)
+oa['accessToken'] = at
+if new_rt: oa['refreshToken'] = new_rt
+oa['expiresAt'] = int(time.time() * 1000) + expires_in * 1000
+if 'claudeAiOauth' in old: old['claudeAiOauth'] = oa
+else: old = oa
+print(json.dumps(old))
+" 2>/dev/null) || return 1
+  [ -z "$new_blob" ] && return 1
+
+  echo "$new_blob" > "$kc"
+  chmod 600 "$kc"
+  keychain_purge
+  security add-generic-password -U -s "$KEYCHAIN_SERVICE" -a "$KEYCHAIN_ACCOUNT" -w "$new_blob"
+  return 0
+}
+
 cmd_restore() {
   local name="$1"
   local email creds kc
   email=$(get_account_field "$name" "email")
   if [ -z "$email" ]; then
     echo "Account '$name' not found. Use: swap add $name --email <email>" >&2; exit 1
+  fi
+  # Skip if already on this account — no keychain churn, no re-login needed
+  local current
+  current=$(cat "$ACTIVE_FILE" 2>/dev/null || true)
+  if [ "$current" = "$name" ]; then
+    echo "Already on '$name' ($email). No swap needed."
+    return 0
   fi
   sync_active_snapshot "$name"   # capture outgoing account's rotated token BEFORE switching
   kc="$VAULT/${name}.keychain"
@@ -283,6 +340,20 @@ cmd_restore() {
   # or claude won't find it and will force a fresh login. -U updates if present.
   security add-generic-password -U -s "$KEYCHAIN_SERVICE" -a "$KEYCHAIN_ACCOUNT" -w "$creds"
   restore_oauth "$name"         # swap the identity block too, or claude shows the old account
+  # If the access token is expired but a refresh token exists, refresh now so
+  # claude starts with a live session instead of needing to self-refresh on launch.
+  local expired
+  expired=$(python3 -c "
+import json, time
+o = json.load(open('$kc')).get('claudeAiOauth', {})
+exp = o.get('expiresAt', 0)
+print('yes' if exp < time.time() * 1000 else 'no')
+" 2>/dev/null)
+  if [ "$expired" = "yes" ]; then
+    if try_refresh "$name"; then
+      echo "Refreshed token for '$name'."
+    fi
+  fi
   printf "%s" "$name" > "$ACTIVE_FILE"
   echo "Switched to '$name' ($email). Restart 'claude' — it'll be signed in automatically (no /login)."
 }
@@ -502,13 +573,10 @@ cmd_swap() {
     want=$(get_account_field "$name" "email")
     who="$(current_auth_email)"
     if [ -n "$who" ] && [ "$(printf '%s' "$who" | tr 'A-Z' 'a-z')" = "$(printf '%s' "$want" | tr 'A-Z' 'a-z')" ]; then
-      echo "✓ Auth still valid ($who) — no browser sign-in needed. Restart 'claude'."
-    elif [ -z "$who" ] && blob_has_refresh "$VAULT/${name}.keychain"; then
-      # Access token expired but a refresh token is cached: claude re-mints on launch.
-      echo "✓ Cached credentials present — Claude will refresh the token automatically on launch. No sign-in needed."
+      echo "✓ Auth valid ($who) — no browser sign-in needed. Restart 'claude'."
     else
-      # who empty (expired + no refresh) OR who != this account (cached creds
-      # don't actually belong to '$name'). Either way: do a real browser sign-in.
+      # Token still not valid after restore+refresh attempt. Either the refresh
+      # token is also dead, or the restored creds belong to the wrong account.
       if [ -n "$who" ] && [ "$who" != "$want" ]; then
         echo "Restored session is '$who', not '$want' — no valid saved auth for '$name'. Re-authenticating..."
       else
