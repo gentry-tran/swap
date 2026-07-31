@@ -65,10 +65,28 @@ backup taken once goes stale as you keep using that account — restoring it lat
 would hand back a dead token and force a login. swap avoids this by re-saving the
 **outgoing** account's live token right before it switches away (only when the
 live identity matches that account), so each backup tracks the latest rotation.
+This applies to **every** path that overwrites the Keychain — `swap use`, the
+interactive picker, and `swap login` (which purges the Keychain before opening the
+browser, so it has to bank the outgoing token first or lose it).
 Two more guards: `swap login` **refuses to save** if the browser signed you into a
 different account than the one you asked for, and a switch only reports "still
 valid" when the restored session's email actually matches the account you picked
 (otherwise it does a real browser login).
+
+**Blobs are validated, not just non-empty.** `security find-generic-password`
+*without* `-w` prints the item's **attribute dump** — non-empty text that a naive
+`[ -s "$file" ]` check happily accepts, and that is not a credential. Caching that
+poisons the vault entry; restoring it writes garbage into the Keychain and you get
+a login prompt on every single swap. So a blob is only cached, and only restored,
+if it parses as JSON carrying a token. A corrupt cache is refused **before** the
+Keychain is purged, so a bad entry can never cost you the login you currently have.
+
+**"Already on that account" is verified, not assumed.** `.active` records intent,
+not reality: the Keychain can be emptied (`claude auth logout`, a purge, another
+tool) and the identity block can drift while `.active` still names the account.
+`swap use <that account>` therefore checks the *live* credential and identity
+before deciding it has nothing to do — otherwise the one command that would repair
+the state is the one command that does nothing.
 
 ## Install
 
