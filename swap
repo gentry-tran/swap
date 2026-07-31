@@ -254,7 +254,11 @@ sync_active_snapshot() {
     local creds
     creds=$(security find-generic-password -s "$KEYCHAIN_SERVICE" -a "$KEYCHAIN_ACCOUNT" -w 2>/dev/null || security find-generic-password -s "$KEYCHAIN_SERVICE" -w 2>/dev/null || true)
     if [ -n "$creds" ]; then
-      printf '%s' "$creds" > "$VAULT/${active}.keychain"
+      # Same writer as cmd_save (echo, trailing newline). Keeping these byte-identical
+      # matters: the README's staleness check diffs this file against `security -w`
+      # output, which is newline-terminated. A bare printf made that diff report a
+      # spurious difference — i.e. "your token is stale" on a perfectly fresh one.
+      echo "$creds" > "$VAULT/${active}.keychain"
       chmod 600 "$VAULT/${active}.keychain"
       save_oauth "$active"
     fi

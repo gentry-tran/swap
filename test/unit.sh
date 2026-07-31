@@ -213,6 +213,13 @@ t_eq "switched to personal" "$(cat "$SWAP_VAULT/.active")" "personal"
 # Guard: don't write the wrong account's token into another's file. After the
 # switch above the live slot belongs to personal; saving 'work' must NOT clobber it.
 t_hasnot "personal vault not corrupted by work's token" "$(cat "$SWAP_VAULT/personal.keychain")" "ROTATED"
+# The README tells users to verify freshness with:
+#   diff <(security find-generic-password -s "Claude Code-credentials" -w) <vault>/<name>.keychain
+# `security -w` emits a trailing newline, so a snapshot written without one makes
+# that diff report a bogus difference — a fresh token reported as stale. Both
+# writers (cmd_save and sync_active_snapshot) must terminate the file identically.
+t_eq "snapshot is newline-terminated (README diff check stays clean)" \
+  "$(tail -c1 "$SWAP_VAULT/work.keychain" | xxd -p)" "0a"
 
 echo "## 'saved' requires BOTH token and identity (lone keychain = needs login)"
 fresh
