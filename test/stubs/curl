@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Test stub for curl. Models the OAuth token refresh endpoint only.
+# Successful refresh returns a new access token + refresh token.
+# Rejects requests without a refresh_token in the body.
+
+body=""
+for arg in "$@"; do
+  case "$prev" in
+    -d) body="$arg";;
+  esac
+  prev="$arg"
+done
+
+# Only model the token endpoint
+if printf '%s' "$*" | grep -q "oauth/token"; then
+  rt=$(printf '%s' "$body" | python3 -c "
+import json, sys
+try:
+    d = json.loads(sys.stdin.read())
+    print(d.get('refresh_token', ''))
+except: print('')
+" 2>/dev/null)
+  if [ -z "$rt" ] || [ "$rt" = "DEAD" ]; then
+    echo '{"error":"invalid_grant"}' >&2
+    exit 22
+  fi
+  # Return a refreshed token set. The new access token embeds the old refresh
+  # token's value so tests can trace which credential was refreshed.
+  printf '{"access_token":"refreshed-%s","refresh_token":"new-%s","expires_in":3600,"token_type":"Bearer","scope":"user:inference"}' "$rt" "$rt"
+  exit 0
+fi
+
+# Fall through: unknown endpoint
+exit 1
