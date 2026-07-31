@@ -12,7 +12,7 @@ WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
 export PATH="$HERE/stubs:$PATH"
-chmod +x "$HERE/stubs/claude" "$HERE/stubs/security" "$SWAP"
+chmod +x "$HERE"/stubs/* "$SWAP"
 export FAKE_KC="$WORK/keychain.slot"
 export SWAP_VAULT="$WORK/vault"
 export SWAP_LSREGISTER="$HERE/stubs/lsregister"
@@ -55,7 +55,12 @@ check "keychain slot == personal's cached blob" "$(cat "$FAKE_KC")" "$(cat "$SWA
 echo "== save snapshots the live credential =="
 "$SWAP" add snap --email snap@example.com >/dev/null
 "$SWAP" save snap >/dev/null   # live slot currently holds personal's blob
-contains "snap snapshot taken from live slot" "$(cat "$SWAP_VAULT/snap.keychain")" "fake-personal@example.com"
+# Compared against the live slot rather than a "fake-personal@example.com"
+# marker: restoring an expired blob refreshes it, which replaces the access
+# token with the refreshed value, so the email no longer appears in the token.
+# Byte-equality with the live slot is what "snapshots the live credential"
+# actually means, and it stays true regardless of any refresh.
+check "snap snapshot taken from live slot" "$(cat "$SWAP_VAULT/snap.keychain")" "$(cat "$FAKE_KC")"
 
 echo "== remove forgets the account + its cache =="
 "$SWAP" remove snap >/dev/null

@@ -53,6 +53,32 @@ token.** So if you swap the Keychain token but leave `oauthAccount` on the
 previous account, `claude` keeps reporting the old account — "the auth didn't
 update." A correct switch updates **both** the token and `oauthAccount`.
 
+### Keeping the cache in sync
+
+The live credential moves on its own: refresh rotates the token on launch, and a
+sign-in done *inside* `claude` (`/login`) never routes through `swap`. So every
+path that overwrites the Keychain — `swap use`, `swap login`, the interactive
+picker — **snapshots the outgoing account's live credential into its vault entry
+first**. That is what keeps a later restore from handing back a dead token.
+
+Which account a live credential belongs to is decided by the `oauthAccount`
+identity block, not by `.active`: after a `/login` inside `claude`, `.active` can
+name a different account than the one whose token is actually loaded, and trusting
+it would file account A's token under account B.
+
+Blobs are validated on the way in and the way out — only JSON carrying a token is
+cached or restored. This matters because `security find-generic-password` *without*
+`-w` prints the item's **attribute dump**: non-empty text that a plain
+`[ -s "$file" ]` test accepts, but which is not a credential. Caching it poisons
+the entry, and restoring it writes garbage to the Keychain → a login prompt after
+every swap. A corrupt entry is rejected *before* the purge, so it can't cost you a
+working login; if the live credential happens to belong to that same account, the
+switch-out snapshot repairs the entry automatically.
+
+Likewise, "already on this account" is checked against the live Keychain and
+identity rather than `.active` alone — otherwise `swap use <active>` no-ops
+precisely when it is being run to repair a logged-out or drifted state.
+
 ### Token refresh
 
 When `accessToken` expires, Claude Code uses `refreshToken` to mint a new one and
@@ -195,3 +221,13 @@ the **default**, unsuffixed item and leaves suffixed profiles alone.
   previous account and the status check reported *that* email. Current `swap`
   detects the mismatch and launches a real login; if you see this on an older
   copy, run `swap login <name>` to capture genuine credentials for it.
+- **"Cached credentials for X are corrupt":** that vault entry holds something
+  that isn't a credential blob — typically a `security find-generic-password`
+  **attribute dump** banked by an older or hand-rolled save that omitted `-w`.
+  Your current login is left intact. Fix with `swap login X` (one browser OAuth),
+  or `swap save X` if you happen to be signed into X right now. `swap list` marks
+  these entries `[!!]` rather than `[OK]`.
+- **`swap use X` says "Already on X" but `claude` still wants a login:** fixed in
+  current `swap` — the skip is now gated on the live Keychain and identity, not on
+  the `.active` file, so `swap use X` repairs a logged-out or drifted state instead
+  of no-oping. On an older copy, `swap login X`.

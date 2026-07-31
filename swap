@@ -78,10 +78,25 @@ if not accounts:
 af = os.environ['ACTIVE_FILE']
 vault = os.environ['VAULT']
 active = open(af).read().strip() if os.path.exists(af) else ''
+
+def cache_state(path):
+    # Mirrors creds_valid(): a file that exists but isn't a credential blob is
+    # broken, not ready — flag it rather than reporting a usable cache.
+    if not os.path.exists(path):
+        return '--'
+    try:
+        o = json.load(open(path))
+    except Exception:
+        return '!!'
+    if isinstance(o, dict):
+        o = o.get('claudeAiOauth', o)
+    ok = isinstance(o, dict) and (o.get('refreshToken') or o.get('accessToken'))
+    return 'OK' if ok else '!!'
+
 for name, info in sorted(accounts.items()):
     marker = ' <-' if name == active else ''
     browser = info.get('browser', 'default')
-    has_creds = 'OK' if os.path.exists(f'{vault}/{name}.keychain') else '--'
+    has_creds = cache_state(f'{vault}/{name}.keychain')
     email = info.get('email', '')
     # When the account name IS the email, show it once; otherwise 'name (email)'.
     ident = email if name == email else f'{name} ({email})'
@@ -142,6 +157,10 @@ cmd_login() {
     echo "Account '$name' not found. Use: swap add $name --email <email>" >&2; exit 1
   fi
   echo "Logging in as $email..."
+  # run_claude_login purges the Keychain before opening the browser, so the
+  # outgoing account's live token — which may be newer than its vault copy after
+  # a refresh rotation — has to be banked FIRST or it is gone for good.
+  sync_active_snapshot "$name"
   run_claude_login "$email" "$browser"
   # Verify the browser session is ACTUALLY this account before saving. If you
   # signed into a different account (e.g. the browser was already logged in as
@@ -150,7 +169,7 @@ cmd_login() {
   if [ -z "$got" ]; then
     echo "Sign-in didn't complete — nothing saved for '$name'." >&2; exit 1
   fi
-  if [ "$(printf '%s' "$got" | tr 'A-Z' 'a-z')" != "$(printf '%s' "$email" | tr 'A-Z' 'a-z')" ]; then
+  if ! same_email "$got" "$email"; then
     echo "Refusing to save: you signed in as '$got', but '$name' expects '$email'." >&2
     echo "Sign out of '$got' in the browser, then run: swap login $name" >&2
     exit 1
@@ -179,7 +198,13 @@ if oa is not None:
 # Restore an account's `oauthAccount` identity block into .claude.json so that
 # `claude` reports/uses the matching account (the token alone is not enough).
 restore_oauth() {
-  local name="$1" f="$VAULT/${name}.oauth.json"
+  # Two statements, not one `local`: in a single `local a=... b=$a`, the second
+  # assignment expands `$a` from the OUTER scope, not the local just declared.
+  # This resolved to the caller's `name` — correct only by the coincidence that
+  # the sole caller happens to use that same variable name. Rename it there and
+  # identity restore would silently no-op, i.e. "the auth didn't update".
+  local name="$1"
+  local f="$VAULT/${name}.oauth.json"
   [ -s "$f" ] || return 0
   CJ="$CLAUDE_JSON" OA="$f" python3 -c "
 import json, os
@@ -201,27 +226,92 @@ cmd_save() {
   if [ -z "$email" ]; then
     echo "Account '$name' not found." >&2; exit 1
   fi
-  # Extract credentials from the Keychain. Claude keys the item by the macOS
-  # account name; fall back to a service-only lookup just in case.
   local creds
-  creds=$(security find-generic-password -s "$KEYCHAIN_SERVICE" -a "$KEYCHAIN_ACCOUNT" -w 2>/dev/null || echo "")
+  creds=$(read_live_creds)
   if [ -z "$creds" ]; then
-    creds=$(security find-generic-password -s "$KEYCHAIN_SERVICE" -w 2>/dev/null || echo "")
-  fi
-  if [ -n "$creds" ]; then
-    echo "$creds" > "$VAULT/${name}.keychain"
-    chmod 600 "$VAULT/${name}.keychain"
-    echo "$email" > "$VAULT/${name}.email"
-    save_oauth "$name"          # capture the matching identity block too
-    echo "Saved credentials for '$name' ($email)"
-  else
     echo "No credentials found in Keychain for $email. Login first: swap login $name" >&2
+    return 0
   fi
+  if ! stash_blob "$name" "$creds"; then
+    echo "Refusing to save '$name': the Keychain returned something that isn't a Claude credential." >&2
+    echo "Existing cache left untouched. Re-authenticate with: swap login $name" >&2
+    return 1
+  fi
+  echo "$email" > "$VAULT/${name}.email"
+  save_oauth "$name"            # capture the matching identity block too
+  echo "Saved credentials for '$name' ($email)"
 }
 
 keychain_purge() {
   # Drop every Claude Code-credentials item so a stale one can't shadow the active account.
   while security delete-generic-password -s "$KEYCHAIN_SERVICE" >/dev/null 2>&1; do :; done
+}
+
+# Case-insensitive email compare. Empty never matches — an unknown identity must
+# not silently satisfy an equality check.
+same_email() {
+  [ -n "$1" ] && [ -n "$2" ] &&
+    [ "$(printf '%s' "$1" | tr 'A-Z' 'a-z')" = "$(printf '%s' "$2" | tr 'A-Z' 'a-z')" ]
+}
+
+# True if stdin is a real Claude credential blob: parseable JSON carrying a token.
+#
+# This is the check that tells a credential apart from `security`'s ATTRIBUTE
+# DUMP. `find-generic-password` WITHOUT -w prints the item's metadata instead of
+# its secret, and that dump is non-empty text — so every `-s`/`-z` emptiness test
+# accepts it as if it were a credential. Caching a dump silently poisons the
+# vault entry, and restoring it later loads garbage into the Keychain, leaving
+# claude to demand a fresh browser login on every single swap.
+creds_valid() {
+  python3 -c "
+import sys, json
+try: o = json.load(sys.stdin)
+except Exception: sys.exit(1)
+if isinstance(o, dict): o = o.get('claudeAiOauth', o)
+sys.exit(0 if isinstance(o, dict) and (o.get('refreshToken') or o.get('accessToken')) else 1)
+" 2>/dev/null
+}
+
+# Same check against a file. Arg: path. (Path is never interpolated into python
+# source — a vault path containing a quote would otherwise break the check.)
+blob_valid() {
+  [ -s "$1" ] && creds_valid < "$1"
+}
+
+# Read the live Claude credential out of the Keychain. Claude keys the item by
+# the macOS account name; fall back to a service-only lookup just in case.
+read_live_creds() {
+  security find-generic-password -s "$KEYCHAIN_SERVICE" -a "$KEYCHAIN_ACCOUNT" -w 2>/dev/null \
+    || security find-generic-password -s "$KEYCHAIN_SERVICE" -w 2>/dev/null \
+    || true
+}
+
+# Write a credential blob into the vault, but ONLY if it really is a credential
+# (see creds_valid). Refuses rather than overwriting a good cache with junk.
+# Args: <name> <blob>. Returns 1 without touching anything if the blob is bad.
+stash_blob() {
+  local name="$1" blob="$2"
+  printf '%s' "$blob" | creds_valid || return 1
+  local tmp="$VAULT/.stash.$$"
+  # Written with `echo` (trailing newline) to stay byte-identical to cmd_save's
+  # historical writer: the README's staleness check diffs this file against
+  # `security -w` output, which is newline-terminated. A bare printf made that
+  # diff report a spurious difference — i.e. "your token is stale" on a fresh one.
+  echo "$blob" > "$tmp"
+  chmod 600 "$tmp"
+  mv -f "$tmp" "$VAULT/${name}.keychain"
+}
+
+# Registered account name owning an email, or empty. Arg: <email>.
+account_for_email() {
+  local want="$1" name
+  [ -n "$want" ] || return 0
+  while IFS= read -r name; do
+    if same_email "$(get_account_field "$name" "email")" "$want"; then
+      printf '%s' "$name"; return 0
+    fi
+  done < <(account_names)
+  return 0
 }
 
 # Email recorded in the live ~/.claude.json oauthAccount block (NOT from the
@@ -240,32 +330,52 @@ print((d.get('oauthAccount') or {}).get('emailAddress', ''))
 # Claude rotates the refresh token on every use (last-refresh-wins), so the
 # vault copy goes stale the moment that account is used. Without this, switching
 # away then back restores a rotated-out (dead) token → forced browser /login.
-# Guard: only overwrite the outgoing account's files when the live identity block
-# actually matches that account, so we never write account A's token into B's file.
+# Guard: the outgoing account is identified from the live identity block, and the
+# blob is validated before it is written, so we never file account A's token under
+# account B and never overwrite a good cache with junk.
 sync_active_snapshot() {
   local target="$1"
-  local active=""
-  [ -f "$ACTIVE_FILE" ] && active=$(cat "$ACTIVE_FILE")
-  [ -z "$active" ] && return 0
-  [ "$active" = "$target" ] && return 0           # not switching away from anything
-  local want live
-  want=$(get_account_field "$active" "email")
-  [ -z "$want" ] && return 0
+  local live owner="" matched=0
+  # Resolve WHO the live credential belongs to. The identity block is the
+  # authority here, not .active: a sign-in done inside claude (/login) never
+  # routes through swap, so .active can name a different account than the one
+  # whose token is actually loaded. Banking on .active alone would then write
+  # account A's token into account B's vault file.
   live=$(live_oauth_email)
-  # Only re-save if the live token demonstrably belongs to the outgoing account.
-  if [ -n "$live" ] && [ "$(printf '%s' "$live" | tr 'A-Z' 'a-z')" = "$(printf '%s' "$want" | tr 'A-Z' 'a-z')" ]; then
-    local creds
-    creds=$(security find-generic-password -s "$KEYCHAIN_SERVICE" -a "$KEYCHAIN_ACCOUNT" -w 2>/dev/null || security find-generic-password -s "$KEYCHAIN_SERVICE" -w 2>/dev/null || true)
-    if [ -n "$creds" ]; then
-      # Same writer as cmd_save (echo, trailing newline). Keeping these byte-identical
-      # matters: the README's staleness check diffs this file against `security -w`
-      # output, which is newline-terminated. A bare printf made that diff report a
-      # spurious difference — i.e. "your token is stale" on a perfectly fresh one.
-      echo "$creds" > "$VAULT/${active}.keychain"
-      chmod 600 "$VAULT/${active}.keychain"
-      save_oauth "$active"
-    fi
+  if [ -n "$live" ]; then
+    owner=$(account_for_email "$live")
+    # A live token belonging to an unregistered account has no home in the
+    # vault. Falling back to .active here is exactly how A's token lands in B.
+    [ -z "$owner" ] && return 0
+    matched=1
+  elif [ -f "$ACTIVE_FILE" ]; then
+    # No identity to go on at all. .active is the only remaining signal — trust
+    # it for the token, but NOT for the identity block (see below).
+    owner=$(cat "$ACTIVE_FILE")
   fi
+  [ -z "$owner" ] && return 0
+  [ "$owner" = "$target" ] && return 0            # not switching away from anything
+  [ -z "$(get_account_field "$owner" "email")" ] && return 0
+  local creds
+  creds=$(read_live_creds)
+  [ -z "$creds" ] && return 0
+  # A dump/garbage read must never overwrite a good cached credential.
+  if stash_blob "$owner" "$creds"; then
+    # Only bank the identity block when it PROVABLY belongs to this account.
+    # Under the .active fallback the live identity is unknown, and copying it
+    # in would corrupt a perfectly good cached identity.
+    if [ "$matched" = 1 ]; then save_oauth "$owner"; fi
+    echo "Cached current credentials for '$owner' before switching."
+  fi
+  return 0
+}
+
+# True when the LIVE state already is this account: a valid credential loaded in
+# the Keychain AND an identity block naming this account. Arg: account name.
+live_state_matches() {
+  local name="$1"
+  read_live_creds | creds_valid || return 1
+  same_email "$(live_oauth_email)" "$(get_account_field "$name" "email")"
 }
 
 # Refresh an expired access token using the refresh token, then update both the
@@ -277,10 +387,12 @@ try_refresh() {
   [ -s "$kc" ] || return 1
   local rt
   rt=$(python3 -c "
-import json
-o = json.load(open('$kc')).get('claudeAiOauth', {})
-print(o.get('refreshToken', ''))
-" 2>/dev/null)
+import sys, json
+try: o = json.load(open(sys.argv[1]))
+except Exception: sys.exit(1)
+if isinstance(o, dict): o = o.get('claudeAiOauth', o)
+print(o.get('refreshToken', '') if isinstance(o, dict) else '')
+" "$kc" 2>/dev/null)
   [ -z "$rt" ] && return 1
 
   local resp
@@ -289,10 +401,14 @@ print(o.get('refreshToken', ''))
     -d "{\"grant_type\":\"refresh_token\",\"refresh_token\":\"$rt\",\"client_id\":\"$OAUTH_CLIENT_ID\"}" 2>/dev/null) || return 1
 
   local new_blob
-  new_blob=$(KC="$kc" python3 -c "
+  # The response is passed via the environment, never interpolated into the
+  # python source: it is attacker-influenceable network data, and a quote
+  # sequence in it would otherwise terminate the literal and inject code.
+  new_blob=$(KC="$kc" RESP="$resp" python3 -c "
 import json, sys, os, time
-try: resp = json.loads('''$resp''')
+try: resp = json.loads(os.environ['RESP'])
 except Exception: sys.exit(1)
+if not isinstance(resp, dict): sys.exit(1)
 at = resp.get('access_token', '')
 new_rt = resp.get('refresh_token', '')
 expires_in = resp.get('expires_in', 3600)
@@ -322,10 +438,22 @@ cmd_restore() {
   if [ -z "$email" ]; then
     echo "Account '$name' not found. Use: swap add $name --email <email>" >&2; exit 1
   fi
-  # Skip if already on this account — no keychain churn, no re-login needed
+  # Skip if already on this account — no keychain churn, no re-login needed.
+  # The skip is gated on the LIVE state, never on .active alone: .active records
+  # intent, not reality. The Keychain can be emptied (`claude auth logout`, a
+  # purge, another tool) and the identity block can drift, both while .active
+  # still names this account. Skipping on intent turns `swap use <active>` into a
+  # no-op at precisely the moment it is being run to REPAIR that state, leaving
+  # no recovery short of a full browser re-login.
   local current
   current=$(cat "$ACTIVE_FILE" 2>/dev/null || true)
-  if [ "$current" = "$name" ]; then
+  if [ "$current" = "$name" ] && live_state_matches "$name"; then
+    # Genuinely already here. Bank the live token anyway — a refresh may have
+    # rotated it since the vault copy was written, and this is the cheapest
+    # moment to capture it.
+    local livecreds
+    livecreds=$(read_live_creds)
+    [ -n "$livecreds" ] && stash_blob "$name" "$livecreds" && save_oauth "$name"
     echo "Already on '$name' ($email). No swap needed."
     return 0
   fi
@@ -333,6 +461,13 @@ cmd_restore() {
   kc="$VAULT/${name}.keychain"
   if [ ! -s "$kc" ]; then
     echo "No saved credentials for '$name'. Run: swap login $name" >&2; exit 1
+  fi
+  # Validate BEFORE purging. A corrupt cache must not cost you the working
+  # credential that is live right now.
+  if ! blob_valid "$kc"; then
+    echo "Cached credentials for '$name' are corrupt (not a Claude credential blob)." >&2
+    echo "Current login left intact. Re-authenticate with: swap login $name" >&2
+    exit 1
   fi
   creds=$(cat "$kc")
   keychain_purge
@@ -344,11 +479,13 @@ cmd_restore() {
   # claude starts with a live session instead of needing to self-refresh on launch.
   local expired
   expired=$(python3 -c "
-import json, time
-o = json.load(open('$kc')).get('claudeAiOauth', {})
-exp = o.get('expiresAt', 0)
+import sys, json, time
+try: o = json.load(open(sys.argv[1]))
+except Exception: sys.exit(0)
+if isinstance(o, dict): o = o.get('claudeAiOauth', o)
+exp = o.get('expiresAt', 0) if isinstance(o, dict) else 0
 print('yes' if exp < time.time() * 1000 else 'no')
-" 2>/dev/null)
+" "$kc" 2>/dev/null)
   if [ "$expired" = "yes" ]; then
     if try_refresh "$name"; then
       echo "Refreshed token for '$name'."
@@ -425,18 +562,6 @@ import sys, json
 try: d = json.load(sys.stdin)
 except Exception: d = {}
 print(d.get('email', '') if d.get('loggedIn') else '')
-" 2>/dev/null
-}
-
-# True if the cached credential blob carries a refresh token (so Claude can
-# re-mint an access token on launch without a browser). Arg: keychain file.
-blob_has_refresh() {
-  python3 -c "
-import sys, json
-try: o = json.load(open('$1'))
-except Exception: sys.exit(1)
-o = o.get('claudeAiOauth', o)
-sys.exit(0 if o.get('refreshToken') else 1)
 " 2>/dev/null
 }
 
@@ -544,7 +669,11 @@ cmd_swap() {
     email=$(get_account_field "$n" "email")
     # "saved" requires BOTH the token AND the identity block. A lone keychain
     # (e.g. a token copied in without a real login) is NOT a usable account.
-    { [ -s "$VAULT/${n}.keychain" ] && [ -s "$VAULT/${n}.oauth.json" ]; } && has="saved" || has="needs login"
+    # A present-but-corrupt cache is called out separately from a missing one,
+    # so "needs login" never hides a file that is actively poisoning the swap.
+    if { blob_valid "$VAULT/${n}.keychain" && [ -s "$VAULT/${n}.oauth.json" ]; }; then has="saved"
+    elif [ -s "$VAULT/${n}.keychain" ] && ! blob_valid "$VAULT/${n}.keychain"; then has="corrupt - needs login"
+    else has="needs login"; fi
     [ "$n" = "$active" ] && marker=" (active)" || marker=""
     # Show the email once when the account name IS the email.
     [ "$n" = "$email" ] && ident="$email" || ident="$n ($email)"
@@ -563,7 +692,7 @@ cmd_swap() {
   fi
 
   echo ""
-  if [ -s "$VAULT/${name}.keychain" ] && [ -s "$VAULT/${name}.oauth.json" ]; then
+  if blob_valid "$VAULT/${name}.keychain" && [ -s "$VAULT/${name}.oauth.json" ]; then
     # A COMPLETE saved account (token + identity) exists: restore it, then VERIFY
     # the restored session actually belongs to THIS account before trusting it.
     # Without the match check, a missing/mismatched identity leaves claude on the
@@ -572,7 +701,7 @@ cmd_swap() {
     local want who
     want=$(get_account_field "$name" "email")
     who="$(current_auth_email)"
-    if [ -n "$who" ] && [ "$(printf '%s' "$who" | tr 'A-Z' 'a-z')" = "$(printf '%s' "$want" | tr 'A-Z' 'a-z')" ]; then
+    if same_email "$who" "$want"; then
       echo "✓ Auth valid ($who) — no browser sign-in needed. Restart 'claude'."
     else
       # Token still not valid after restore+refresh attempt. Either the refresh
@@ -587,10 +716,14 @@ cmd_swap() {
       cmd_login "$name"
     fi
   else
-    # First time for this account (or cache cleared): seed it with one browser
-    # OAuth. After this, future swaps are instant restores.
+    # First time for this account (or the cache is missing/corrupt): seed it with
+    # one browser OAuth. After this, future swaps are instant restores.
     local em browser; em=$(get_account_field "$name" "email")
-    echo "No saved credentials for '$name' yet."
+    if [ -s "$VAULT/${name}.keychain" ] && ! blob_valid "$VAULT/${name}.keychain"; then
+      echo "Cached credentials for '$name' are corrupt — re-authenticating to replace them."
+    else
+      echo "No saved credentials for '$name' yet."
+    fi
     browser="$(ensure_browser "$name")"
     echo "Opening ${browser:-the default browser} to sign in as ${em}..."
     cmd_login "$name"

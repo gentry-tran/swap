@@ -240,6 +240,13 @@ t_hasnot "personal vault not corrupted by work's token" "$(cat "$SWAP_VAULT/pers
 # writers (cmd_save and sync_active_snapshot) must terminate the file identically.
 t_eq "snapshot is newline-terminated (README diff check stays clean)" \
   "$(tail -c1 "$SWAP_VAULT/work.keychain" | xxd -p)" "0a"
+# Close the loop: banking the rotated token is only worth anything if switching
+# BACK actually hands it over. Had the snapshot not happened, the vault would
+# still hold work's pre-rotation token and the restored slot would carry that
+# instead — so the marker below is what distinguishes the two outcomes.
+run - use work
+t_rc "switch back rc0" 0
+t_filehas "rotated token survives the round trip" "$FAKE_KC" "ROTATED"
 
 echo "## 'saved' requires BOTH token and identity (lone keychain = needs login)"
 fresh
@@ -277,6 +284,160 @@ run 'a1\n' swap
 # Restored session resolves to a2, not a1 -> must NOT claim "still valid"; must re-auth.
 t_hasnot "no false still-valid on mismatch" "Auth still valid"
 t_has "mismatch forces real login" "to sign in"
+
+echo "## corrupt-cache rejection (an attribute dump is not a credential)"
+# `security find-generic-password` WITHOUT -w prints the item's ATTRIBUTE DUMP
+# instead of the secret. That output is non-empty text, so every -s/-z emptiness
+# test accepts it — but it is not a credential. Caching it poisons the vault
+# entry, and restoring it later loads garbage into the Keychain, so claude
+# demands a browser login on every swap.
+DUMP='keychain: "/Users/x/Library/Keychains/login.keychain-db"
+class: "genp"
+attributes:
+    "acct"<blob>="w@example.com"
+    "svce"<blob>="Claude Code-credentials"'
+# Build a credential blob: <email> <refresh-token> [expiresAt]. Defaults to a
+# far-future expiry so a refresh doesn't rewrite the blob mid-assertion.
+mkblob() { printf '{"claudeAiOauth":{"accessToken":"fake-%s","refreshToken":"%s","expiresAt":%s}}' "$1" "$2" "${3:-99999999999999}"; }
+fresh
+run - add work --email w@example.com >/dev/null
+run - add home --email h@example.com >/dev/null
+run - login work >/dev/null
+run - login home >/dev/null                  # active=home; work's creds are NOT live
+printf '%s' "$DUMP" > "$SWAP_VAULT/work.keychain"
+run - list
+# Positive AND negative controls alongside the corrupt marker: without them this
+# assertion would still pass if cache_state() returned '!!' unconditionally.
+t_has "list flags corrupt cache, not OK" "[!!] work"
+t_has "list marks a healthy cache OK"    "[OK] home"
+run - add fresh1 --email f1@example.com >/dev/null
+run - list
+t_has "list marks an absent cache --"    "[--] fresh1"
+run - remove fresh1 >/dev/null
+run - use work
+t_rc "use rejects corrupt cache" 1
+t_has "use names the corruption" "corrupt"
+t_has "use keeps you signed in" "Current login left intact"
+t_filehas "use did NOT purge the live keychain" "$FAKE_KC" "fake-h@example.com"
+# save must not bank a dump either, and must leave the existing cache alone.
+run - login work >/dev/null                  # restore a good cache for work
+GOOD_BLOB="$(cat "$SWAP_VAULT/work.keychain")"
+printf '%s' "$DUMP" > "$FAKE_KC"             # live slot now returns a dump
+run - save work
+t_rc "save rejects corrupt blob" 1
+t_has "save explains refusal" "isn't a Claude credential"
+t_eq "save left good cache intact" "$(cat "$SWAP_VAULT/work.keychain")" "$GOOD_BLOB"
+# A switch-out must not let a dump in the live slot clobber a good cache either.
+printf '%s' "$GOOD_BLOB" > "$SWAP_VAULT/work.keychain"
+printf '%s' "$DUMP" > "$FAKE_KC"
+run - use home
+t_eq "corrupt live slot did not poison the cache" "$(cat "$SWAP_VAULT/work.keychain")" "$GOOD_BLOB"
+t_hasnot "corrupt live slot not announced as cached" "Cached current credentials"
+# The interactive picker self-heals instead of dying: corrupt cache -> re-auth.
+printf '%s' "$DUMP" > "$SWAP_VAULT/work.keychain"
+run 'work\n' swap
+t_rc "interactive swap survives corrupt cache" 0
+t_has "interactive swap announces repair" "corrupt"
+t_filehas "interactive swap replaced the cache" "$SWAP_VAULT/work.keychain" "fake-w@example.com"
+# A poisoned cache for the account that is LIVE RIGHT NOW needs no re-auth at
+# all: the already-active snapshot re-banks the live credential over the poison.
+# This is the interaction between the two guards — the corrupt-cache check must
+# not refuse a switch that the snapshot can repair from the live slot.
+run - login work >/dev/null                  # active=work, and work's creds are live
+printf '%s' "$DUMP" > "$SWAP_VAULT/work.keychain"
+run - use work
+t_rc "poisoned cache self-heals from the live slot" 0
+t_has "self-heal needs no re-auth" "No swap needed"
+t_filehas "self-heal replaced the poisoned cache" "$SWAP_VAULT/work.keychain" "claudeAiOauth"
+t_hasnot "self-heal did not report corruption" "corrupt"
+
+echo "## login banks the outgoing account before purging the Keychain"
+# run_claude_login purges the Keychain before opening the browser. The outgoing
+# account's live token may be newer than its vault copy (refresh rotates it), so
+# failing to bank it first loses it for good.
+fresh
+run - add work --email w@example.com >/dev/null
+run - add home --email h@example.com >/dev/null
+run - login work >/dev/null
+printf '%s' "$(mkblob w@example.com ROTATED2)" > "$FAKE_KC"   # claude rotated work's token
+run - login home
+t_rc "login rc0" 0
+t_filehas "login banked the outgoing rotated token" "$SWAP_VAULT/work.keychain" "ROTATED2"
+t_eq "login switched active to home" "$(cat "$SWAP_VAULT/.active")" "home"
+
+echo "## 'already active' is verified against live state, not just .active"
+# .active records INTENT, not reality: the Keychain can be emptied (claude auth
+# logout, a purge, another tool) and the identity block can drift, both while
+# .active still names this account. Skipping the restore on the strength of
+# .active alone turns `swap use <active>` into a no-op at exactly the moment it
+# is being run to REPAIR that state, leaving no recovery short of a re-login.
+fresh
+run - add work --email w@example.com >/dev/null
+run - login work >/dev/null
+t_eq "active is work" "$(cat "$SWAP_VAULT/.active")" "work"
+printf '' > "$FAKE_KC"                       # keychain emptied out from under us
+run - use work
+t_rc "use repairs an empty keychain" 0
+t_hasnot "empty keychain is not a no-op" "No swap needed"
+t_filehas "use restored the credential" "$FAKE_KC" "claudeAiOauth"
+# Identity drift: still 'active', but oauthAccount names a different account.
+python3 -c "import json,os;p=os.environ['SWAP_CLAUDE_JSON'];d=json.load(open(p));d['oauthAccount']['emailAddress']='STALE@example.com';json.dump(d,open(p,'w'))"
+run - use work
+t_hasnot "identity drift is not a no-op" "No swap needed"
+t_eq "use repaired the drifted identity" "$(cj_email)" "w@example.com"
+# Genuine no-op: the live state really does match, so skipping is correct.
+run - use work
+t_has "true already-active is a no-op" "No swap needed"
+t_rc "true already-active rc0" 0
+
+echo "## token refresh survives a hostile response body (no source interpolation)"
+# The refresh response is network data. Interpolating it into python source lets
+# a quote sequence in the body terminate the string literal, so the refresh dies
+# silently (SyntaxError) — or executes attacker-chosen source. Drive a real
+# refresh whose response embeds ''' and require it to still succeed.
+fresh
+run - add work  --email w@example.com >/dev/null
+run - add other --email o@example.com >/dev/null
+run - login work  >/dev/null
+run - login other >/dev/null                 # switch away so 'use work' really restores
+# Planted AFTER the switch-away: leaving on work would let the switch-out
+# snapshot overwrite this blob with the live one before 'use work' reads it.
+printf '%s' "$(mkblob w@example.com "abc'''def" 0)" > "$SWAP_VAULT/work.keychain"   # expired -> forces refresh
+run - use work
+t_rc "refresh with quote-laden response rc0" 0
+t_filehas "hostile response still refreshed the token" "$SWAP_VAULT/work.keychain" "new-abc'''def"
+t_has "refresh reported success" "Refreshed token"
+
+echo "## static: no self-referencing 'local' declarations (ShellCheck SC2318)"
+# In `local a="$1" b="...$a..."`, the second assignment expands $a from the OUTER
+# scope — NOT the local just declared on the same line. restore_oauth had exactly
+# this, and it resolved correctly only because its sole caller happened to use a
+# variable of the same name. Renaming that caller variable would have made
+# identity restore silently no-op ("the auth didn't update"). Static check
+# because the bug is invisible at runtime while the coincidence holds.
+SELFREF="$(python3 - "$REPO/swap" <<'PY'
+import re, sys
+bad = []
+for i, line in enumerate(open(sys.argv[1]), 1):
+    m = re.match(r'\s*local\s+(.*)', line.rstrip('\n'))
+    if not m:
+        continue
+    assigned = []
+    # Split on whitespace between assignments; good enough for this codebase's
+    # style (no spaces inside the quoted values on `local` lines).
+    for tok in m.group(1).split():
+        if '=' not in tok:
+            assigned.append(tok.strip('"'))
+            continue
+        var, _, val = tok.partition('=')
+        if any(re.search(r'\$\{?%s\b' % re.escape(a), val) for a in assigned if a):
+            bad.append('%d: %s' % (i, line.strip()))
+            break
+        assigned.append(var)
+print('\n'.join(bad))
+PY
+)"
+t_eq "no self-referencing local declarations" "$SELFREF" ""
 
 echo "## browser detection (LaunchServices-derived, filtered) via 'swap browsers'"
 run - browsers
